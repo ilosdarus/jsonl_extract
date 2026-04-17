@@ -1,0 +1,219 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>JSONL User Message Extractor</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #f5f5f5; color: #333; padding: 20px; }
+  h1 { text-align: center; margin-bottom: 20px; font-size: 1.4em; }
+
+  #drop-zone {
+    border: 3px dashed #aaa; border-radius: 12px; padding: 60px 20px;
+    text-align: center; color: #888; font-size: 1.1em; cursor: pointer;
+    transition: all .2s; margin-bottom: 20px; background: #fafafa;
+  }
+  #drop-zone.drag-over { border-color: #4a90d9; background: #e8f0fe; color: #4a90d9; }
+  #drop-zone.has-file { border-style: solid; border-color: #5cb85c; color: #5cb85c; padding: 20px; }
+
+  .toolbar { display: flex; gap: 10px; margin-bottom: 16px; align-items: center; flex-wrap: wrap; }
+  .toolbar button {
+    padding: 8px 16px; border: none; border-radius: 6px; cursor: pointer;
+    font-size: .9em; transition: background .2s;
+  }
+  .btn-primary { background: #4a90d9; color: #fff; }
+  .btn-primary:hover { background: #357abd; }
+  .btn-danger { background: #d9534f; color: #fff; }
+  .btn-danger:hover { background: #c9302c; }
+  .btn-success { background: #5cb85c; color: #fff; }
+  .btn-success:hover { background: #449d44; }
+  .stats { margin-left: auto; color: #666; font-size: .9em; }
+
+  #messages-list { display: flex; flex-direction: column; gap: 12px; margin-bottom: 20px; }
+
+  .msg-card {
+    background: #fff; border-radius: 8px; padding: 16px; box-shadow: 0 1px 3px rgba(0,0,0,.1);
+    position: relative; border-left: 4px solid #4a90d9;
+  }
+  .msg-card.deleted { opacity: .35; border-left-color: #ccc; }
+  .msg-card .msg-header {
+    display: flex; justify-content: space-between; align-items: center;
+    margin-bottom: 8px; font-weight: 600; color: #4a90d9; font-size: .95em;
+  }
+  .msg-card .msg-header button {
+    padding: 4px 12px; border: 1px solid #ddd; border-radius: 4px;
+    cursor: pointer; font-size: .8em; background: #fff; transition: all .2s;
+  }
+  .msg-card .msg-header .btn-del { color: #d9534f; border-color: #d9534f; }
+  .msg-card .msg-header .btn-del:hover { background: #d9534f; color: #fff; }
+  .msg-card .msg-header .btn-restore { color: #5cb85c; border-color: #5cb85c; }
+  .msg-card .msg-header .btn-restore:hover { background: #5cb85c; color: #fff; }
+  .msg-card .msg-body { white-space: pre-wrap; word-break: break-word; font-size: .9em; line-height: 1.6; max-height: 300px; overflow-y: auto; }
+
+  #output-section { margin-top: 20px; }
+  #output-section textarea {
+    width: 100%; height: 400px; font-family: "Cascadia Code", Consolas, monospace;
+    font-size: .85em; padding: 12px; border: 1px solid #ccc; border-radius: 8px;
+    resize: vertical; line-height: 1.6;
+  }
+  .copy-feedback { color: #5cb85c; font-weight: 600; margin-left: 10px; opacity: 0; transition: opacity .3s; }
+  .copy-feedback.show { opacity: 1; }
+</style>
+</head>
+<body>
+<h1>JSONL User Message Extractor</h1>
+
+<div id="drop-zone">拖拽 .jsonl 文件到这里，或点击选择文件</div>
+<input type="file" id="file-input" accept=".jsonl" style="display:none">
+
+<div class="toolbar" id="toolbar" style="display:none">
+  <button class="btn-primary" onclick="generateOutput()">Generate Preview</button>
+  <button class="btn-danger" onclick="deleteAll()">Delete All</button>
+  <button class="btn-success" onclick="restoreAll()">Restore All</button>
+  <span class="stats" id="stats"></span>
+</div>
+
+<div id="messages-list"></div>
+
+<div id="output-section" style="display:none">
+  <div class="toolbar">
+    <button class="btn-primary" onclick="copyOutput()">Copy to Clipboard</button>
+    <span class="copy-feedback" id="copy-feedback">Copied!</span>
+  </div>
+  <textarea id="output" readonly></textarea>
+</div>
+
+<script>
+const CONTINUE_PREFIX = "This session is being continued from a previous conversation";
+const IDE_TAG_RE = /<ide_opened_file>[\s\S]*?<\/ide_opened_file>/g;
+
+let messages = []; // { id, text, deleted }
+
+const dropZone = document.getElementById("drop-zone");
+const fileInput = document.getElementById("file-input");
+
+dropZone.addEventListener("click", () => fileInput.click());
+dropZone.addEventListener("dragover", e => { e.preventDefault(); dropZone.classList.add("drag-over"); });
+dropZone.addEventListener("dragleave", () => dropZone.classList.remove("drag-over"));
+dropZone.addEventListener("drop", e => {
+  e.preventDefault();
+  dropZone.classList.remove("drag-over");
+  if (e.dataTransfer.files.length) handleFile(e.dataTransfer.files[0]);
+});
+fileInput.addEventListener("change", () => { if (fileInput.files.length) handleFile(fileInput.files[0]); });
+
+function handleFile(file) {
+  const reader = new FileReader();
+  reader.onload = () => {
+    parseJSONL(reader.result);
+    dropZone.classList.add("has-file");
+    dropZone.textContent = `Loaded: ${file.name} (${messages.length} user messages)`;
+  };
+  reader.readAsText(file);
+}
+
+function extractText(content) {
+  if (typeof content === "string") return content;
+  if (Array.isArray(content)) {
+    return content.filter(c => c.type === "text").map(c => c.text).join("\n");
+  }
+  return "";
+}
+
+function cleanText(text) {
+  return text.replace(IDE_TAG_RE, "").trim();
+}
+
+function parseJSONL(raw) {
+  messages = [];
+  const lines = raw.split("\n").filter(Boolean);
+  let id = 0;
+
+  for (const line of lines) {
+    try {
+      const obj = JSON.parse(line);
+      let role = null, content = null;
+
+      if (obj.role) { role = obj.role; content = obj.content; }
+      if (obj.message?.role) { role = obj.message.role; content = obj.message.content; }
+
+      if (role === "user") {
+        let text = extractText(content);
+        text = cleanText(text);
+        if (!text) continue;
+        if (text.startsWith(CONTINUE_PREFIX)) continue;
+        messages.push({ id: id++, text, deleted: false });
+      }
+    } catch (e) {}
+  }
+
+  renderMessages();
+  document.getElementById("toolbar").style.display = "flex";
+  updateStats();
+}
+
+function renderMessages() {
+  const list = document.getElementById("messages-list");
+  list.innerHTML = messages.map(m => `
+    <div class="msg-card ${m.deleted ? 'deleted' : ''}" id="card-${m.id}">
+      <div class="msg-header">
+        <span>Round ${m.id + 1}</span>
+        ${m.deleted
+          ? `<button class="btn-restore" onclick="toggleMsg(${m.id})">Restore</button>`
+          : `<button class="btn-del" onclick="toggleMsg(${m.id})">Delete</button>`}
+      </div>
+      <div class="msg-body">${escapeHTML(m.text)}</div>
+    </div>
+  `).join("");
+}
+
+function toggleMsg(id) {
+  const m = messages.find(x => x.id === id);
+  m.deleted = !m.deleted;
+  const card = document.getElementById(`card-${id}`);
+  card.classList.toggle("deleted", m.deleted);
+  const btn = card.querySelector(".msg-header button");
+  if (m.deleted) { btn.textContent = "Restore"; btn.className = "btn-restore"; }
+  else { btn.textContent = "Delete"; btn.className = "btn-del"; }
+  updateStats();
+}
+
+function deleteAll() { messages.forEach(m => m.deleted = true); renderMessages(); updateStats(); }
+function restoreAll() { messages.forEach(m => m.deleted = false); renderMessages(); updateStats(); }
+
+function updateStats() {
+  const active = messages.filter(m => !m.deleted).length;
+  document.getElementById("stats").textContent = `${active} / ${messages.length} messages kept`;
+}
+
+function generateOutput() {
+  let round = 1;
+  let md = "# Claude User Messages\n\n";
+  for (const m of messages) {
+    if (m.deleted) continue;
+    md += `## Round ${round}\n\n${m.text}\n\n---\n\n`;
+    round++;
+  }
+  document.getElementById("output").value = md;
+  document.getElementById("output-section").style.display = "block";
+  document.getElementById("output-section").scrollIntoView({ behavior: "smooth" });
+}
+
+function copyOutput() {
+  const textarea = document.getElementById("output");
+  navigator.clipboard.writeText(textarea.value).then(() => {
+    const fb = document.getElementById("copy-feedback");
+    fb.classList.add("show");
+    setTimeout(() => fb.classList.remove("show"), 1500);
+  });
+}
+
+function escapeHTML(s) {
+  const d = document.createElement("div");
+  d.textContent = s;
+  return d.innerHTML;
+}
+</script>
+</body>
+</html>
